@@ -1,4 +1,4 @@
-// 版本變更紀錄：20261128_v01 - iOS HLS (.m3u8/.ts) 清單解析與 TS 音訊抽離送入輸出末端 EQ ＋ 既有影格對齊解碼與直通保底
+// 版本變更紀錄：20261202_v01 - 消除 iOS EQ 爆音與分段接縫咔嗒聲（緩衝微淡入淡出包絡 ＋ 動態餘裕補償 ＋ 限幅器強化 ＋ 重低音防過載微調）
 function safeParseJSON(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
@@ -106,7 +106,7 @@ const eqBands = [
 const defaultPresets = {
   flat:      { label: '原音',   gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
   voice:     { label: '人聲',   gains: [-5, -4, -4, -3, 2, 5, 5, 4, 1, -2] },
-  bass:      { label: '重低音', gains: [0, 4, 9, 8, 0, 0, 4, 7, 4, 0] },
+  bass:      { label: '重低音', gains: [2, 5, 6, 4, 0, 0, 3, 5, 3, 0] },
   classical: { label: '古典',   gains: [4, 3, 2, 0, -1, 0, 2, 4, 5, 4] },
   custom:    { label: '自訂',   gains: [0, 2, 4, 2, 0, 2, 4, 3, 2, 0] }
 };
@@ -230,6 +230,7 @@ let directFadeTimer = null;
 
 const FADE_DURATION = 0.3;
 const SLEEP_FADE_DURATION = 5.0;
+const IOS_EDGE_FADE_SEC = 0.007;
 
 let longPressTimer = null;
 let isDraggingMode = false;
@@ -957,14 +958,26 @@ function toggleGridCols() {
   applyGridCols();
 }
 
-// ==================== 增益職責切分：Preamp 僅負責前級，fadeGainNode 統一負責降音與淡入淡出 ====================
+// ==================== 增益職責切分：Preamp（含動態餘裕補償）僅負責前級，fadeGainNode 統一負責降音與淡入淡出 ====================
 function getTargetOutputGain() {
   return isAttMuted ? 0.1 : 1.0;
 }
 
+function computeHeadroomCompensationDb() {
+  const gains = getCurrentSliderGains();
+  const maxBandGain = gains.length > 0 ? Math.max(...gains) : 0;
+  if (maxBandGain <= 3) return 0;
+  return -Math.min(6, Math.round((maxBandGain - 3) * 0.75));
+}
+
+function computeEffectivePreampGain() {
+  const chDb = getChannelPreampDb(currentIndex);
+  const headroomDb = computeHeadroomCompensationDb();
+  return dbToLinearGain(chDb + headroomDb);
+}
+
 function applyAudioAttenuation() {
   const targetGain = getTargetOutputGain();
-  const chDb = getChannelPreampDb(currentIndex);
 
   if (audioCtx && audioCtx.state !== 'running') {
     audioCtx.resume().catch(() => {});
@@ -981,7 +994,7 @@ function applyAudioAttenuation() {
   }
 
   if (preampNode) {
-    preampNode.gain.value = dbToLinearGain(chDb);
+    preampNode.gain.value = computeEffectivePreampGain();
   }
 
   if (isIOSDevice && isDirectMode && !isIosFramedEqActive) {
@@ -1507,7 +1520,7 @@ function getChannelPreampDb(idx) {
 function applyCurrentChannelPreamp() {
   const db = getChannelPreampDb(currentIndex);
   syncPreampUI(db);
-  if (preampNode) preampNode.gain.value = dbToLinearGain(db);
+  if (preampNode) preampNode.gain.value = computeEffectivePreampGain();
 }
 
 function refreshChannelSubTags() {
@@ -1543,7 +1556,7 @@ function ensureAudioGraph(resumeNow = false) {
       eqChainInputNode.gain.value = 1.0;
 
       preampNode = audioCtx.createGain();
-      preampNode.gain.value = dbToLinearGain(getChannelPreampDb(currentIndex));
+      preampNode.gain.value = computeEffectivePreampGain();
 
       filterNodes = eqBands.map(band => {
         const filter = audioCtx.createBiquadFilter();
@@ -1553,12 +1566,13 @@ function ensureAudioGraph(resumeNow = false) {
         return filter;
       });
 
+      // 緊密磚牆限幅器，防止高增益低頻瞬間破音
       limiterNode = audioCtx.createDynamicsCompressor();
-      limiterNode.threshold.value = -1.5;
-      limiterNode.knee.value = 6;
-      limiterNode.ratio.value = 12;
-      limiterNode.attack.value = 0.003;
-      limiterNode.release.value = 0.15;
+      limiterNode.threshold.value = -3.0;
+      limiterNode.knee.value = 12;
+      limiterNode.ratio.value = 20;
+      limiterNode.attack.value = 0.001;
+      limiterNode.release.value = 0.14;
 
       fadeGainNode = audioCtx.createGain();
       fadeGainNode.gain.value = getTargetOutputGain();
@@ -1590,7 +1604,7 @@ function ensureAudioGraph(resumeNow = false) {
       if (rp && typeof rp.catch === 'function') rp.catch(() => {});
     }
 
-    preampNode.gain.value = dbToLinearGain(getChannelPreampDb(currentIndex));
+    preampNode.gain.value = computeEffectivePreampGain();
     if (fadeGainNode && !isDirectMode) fadeGainNode.gain.value = getTargetOutputGain();
     const gains = getCurrentSliderGains();
     filterNodes.forEach((f, i) => { f.gain.value = gains[i] || 0; });
@@ -1682,7 +1696,6 @@ function extractAlignedAudioFrames(ring, maxFrames = 40) {
   };
 }
 
-// 抽離 MPEG-TS（188 bytes/packet）中的音訊 PES 酬載，供後續影格邊界對齊
 function extractAudioPayloadFromTs(tsBytes) {
   if (!tsBytes || tsBytes.length < 188) return new Uint8Array(0);
   const payloads = [];
@@ -1714,7 +1727,6 @@ function extractAudioPayloadFromTs(tsBytes) {
     let dataSlice = pkt.subarray(idx);
     if (pusi && dataSlice.length >= 9 && dataSlice[0] === 0x00 && dataSlice[1] === 0x00 && dataSlice[2] === 0x01) {
       const streamId = dataSlice[3];
-      // 音訊 PES stream_id 範圍 0xC0..0xDF
       if (streamId < 0xC0 || streamId > 0xDF) continue;
       const pesHeaderDataLen = dataSlice[8];
       const pesPayloadStart = 9 + pesHeaderDataLen;
@@ -1810,7 +1822,47 @@ function stopIosBufferStream() {
   iosActiveSources = [];
 }
 
-function drainIosFrameQueue(token, onFirstBufferReady, minFramesThreshold = 10) {
+// 排程解碼後的 AudioBuffer，並套用首尾微淡入淡出包絡抹平接縫咔嗒聲
+function scheduleDecodedAudioBuffer(decoded, token) {
+  if (token !== switchToken || !audioCtx || !eqChainInputNode || !decoded || decoded.duration <= 0) return;
+  if (audioCtx.state !== 'running') {
+    audioCtx.resume().catch(() => {});
+  }
+
+  const now = audioCtx.currentTime;
+  const fadeEdge = Math.min(IOS_EDGE_FADE_SEC, decoded.duration * 0.2);
+
+  if (iosNextPlayTime < now + 0.05) {
+    iosNextPlayTime = now + 0.09;
+  }
+
+  const startAt = iosNextPlayTime;
+  const segGain = audioCtx.createGain();
+  segGain.gain.setValueAtTime(0.0001, startAt);
+  segGain.gain.linearRampToValueAtTime(1.0, startAt + fadeEdge);
+
+  const fadeOutStart = Math.max(startAt + fadeEdge, startAt + decoded.duration - fadeEdge);
+  segGain.gain.setValueAtTime(1.0, fadeOutStart);
+  segGain.gain.linearRampToValueAtTime(0.0001, startAt + decoded.duration);
+
+  const src = audioCtx.createBufferSource();
+  src.buffer = decoded;
+  src.connect(segGain);
+  segGain.connect(eqChainInputNode);
+  src.start(startAt);
+
+  // 輕微重疊接縫（約 3ms）搭配包絡線，讓相鄰區段平滑銜接
+  const overlap = Math.min(0.003, fadeEdge * 0.4);
+  iosNextPlayTime = startAt + Math.max(0.02, decoded.duration - overlap);
+
+  iosActiveSources.push(src);
+  src.onended = () => {
+    iosActiveSources = iosActiveSources.filter(s => s !== src);
+    try { segGain.disconnect(); } catch (_) {}
+  };
+}
+
+function drainIosFrameQueue(token, onFirstBufferReady, minFramesThreshold = 12) {
   if (iosDecodeBusy || token !== switchToken || !audioCtx || !eqChainInputNode) return;
   if (iosFrameBatch.length < minFramesThreshold) return;
 
@@ -1829,22 +1881,7 @@ function drainIosFrameQueue(token, onFirstBufferReady, minFramesThreshold = 10) 
     .then(decoded => {
       iosDecodeBusy = false;
       if (token !== switchToken || !audioCtx || !eqChainInputNode) return;
-      if (audioCtx.state !== 'running') {
-        audioCtx.resume().catch(() => {});
-      }
-      const now = audioCtx.currentTime;
-      if (iosNextPlayTime < now + 0.05) {
-        iosNextPlayTime = now + 0.09;
-      }
-      const src = audioCtx.createBufferSource();
-      src.buffer = decoded;
-      src.connect(eqChainInputNode);
-      src.start(iosNextPlayTime);
-      iosNextPlayTime += decoded.duration;
-      iosActiveSources.push(src);
-      src.onended = () => {
-        iosActiveSources = iosActiveSources.filter(s => s !== src);
-      };
+      scheduleDecodedAudioBuffer(decoded, token);
 
       if (onFirstBufferReady) {
         const cb = onFirstBufferReady;
@@ -1876,7 +1913,6 @@ function promoteIosEqTakeover(token, isHls, onTakeoverSuccess) {
   onTakeoverSuccess();
 }
 
-// iOS 連續音訊串流（MP3 / ADTS AAC）：影格對齊解碼 ＋ 輸出末端 EQ
 function startIosFramedEqEngine(url, token, onTakeoverSuccess) {
   if (!url || typeof url !== 'string') return;
   if (!ensureAudioGraph(true) || !audioCtx || !eqChainInputNode) return;
@@ -1938,7 +1974,7 @@ function startIosFramedEqEngine(url, token, onTakeoverSuccess) {
             iosByteRing = extracted.remainder;
             if (extracted.frames.length > 0) {
               iosFrameBatch.push(...extracted.frames);
-              drainIosFrameQueue(token, onReadyCallback, 10);
+              drainIosFrameQueue(token, onReadyCallback, 12);
             }
           }
           readLoop();
@@ -1953,7 +1989,6 @@ function startIosFramedEqEngine(url, token, onTakeoverSuccess) {
     });
 }
 
-// iOS HLS（.m3u8 / .ts）抽音軌送入輸出末端 EQ 引擎
 function startIosHlsEqEngine(url, token, onTakeoverSuccess) {
   if (!url || typeof url !== 'string') return;
   if (!ensureAudioGraph(true) || !audioCtx || !eqChainInputNode) return;
@@ -2003,7 +2038,7 @@ function startIosHlsEqEngine(url, token, onTakeoverSuccess) {
     iosByteRing = extracted.remainder;
     if (extracted.frames.length > 0) {
       iosFrameBatch.push(...extracted.frames);
-      drainIosFrameQueue(token, onReadyCallback, 6);
+      drainIosFrameQueue(token, onReadyCallback, 8);
     }
   };
 
@@ -2134,7 +2169,7 @@ function onPreampChange() {
   localStorage.setItem('perChannelPreampMap', JSON.stringify(perChannelPreamp));
   syncPreampUI(db);
   refreshChannelSubTags();
-  if (preampNode) preampNode.gain.value = dbToLinearGain(db);
+  if (preampNode) preampNode.gain.value = computeEffectivePreampGain();
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   updateStatusEQText();
 }
@@ -2150,6 +2185,7 @@ function applyEQGains(presetKey) {
   const preset = eqPresets[presetKey] || eqPresets.flat;
   syncSlidersUI(preset.gains);
   if (filterNodes.length === 10) preset.gains.forEach((g, i) => { filterNodes[i].gain.value = g; });
+  if (preampNode) preampNode.gain.value = computeEffectivePreampGain();
 }
 
 function syncSlidersUI(gains) {
@@ -2192,6 +2228,7 @@ function onSliderChange() {
   const gains = getCurrentSliderGains();
   syncSlidersUI(gains);
   if (filterNodes.length === 10) gains.forEach((g, i) => { filterNodes[i].gain.value = g; });
+  if (preampNode) preampNode.gain.value = computeEffectivePreampGain();
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   eqPresets.custom.gains = gains;
   localStorage.setItem('customRadioEQ10Presets_v2', JSON.stringify(eqPresets));
@@ -2215,8 +2252,8 @@ function resetDefaultPresets() {
   localStorage.removeItem('perChannelPreampMap');
   syncPreampUI(0);
   refreshChannelSubTags();
-  if (preampNode) preampNode.gain.value = 1.0;
   setEQ(currentEQ, true);
+  if (preampNode) preampNode.gain.value = computeEffectivePreampGain();
   statusSub.innerText = '🔄 已還原 EQ 曲線與各台前級歸零';
 }
 
